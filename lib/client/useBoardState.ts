@@ -1,12 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { BoardState } from "@/lib/dto";
 import { api, ApiError } from "@/lib/client/api";
 import { channels } from "@/lib/realtime";
 import { useChannel } from "@/lib/client/useChannel";
 import { useTabHidden } from "@/lib/client/useTabHidden";
 import { sameJson } from "@/lib/client/equal";
+import { Refetcher } from "@/lib/client/refetch";
+
+// How a phone follows the board. The host screen is ONE client and keeps the
+// fast poll; the students are the whole class, and every fetch costs the
+// database five queries. So while the student's channel is SUBSCRIBED the poll
+// is only a slow safety net — the 5 s cadence returns the moment it is not.
+const POLL_MS = 5_000;
+const POLL_SUBSCRIBED_MS = 15_000;
+const POLL_HIDDEN_MS = 30_000;
+/** One lobby event reaches the whole class at once: spread the refetches, and
+ * let a burst (many games ending together) collapse into one fetch per gap. */
+const STUDENT_JITTER_MS = 300;
+const STUDENT_MIN_GAP_MS = 1_500;
 
 /** Fetch authoritative board state on mount, keep it fresh by refetching on any
  * lobby-channel event, and expose a manual refresh. Used by both the host board
@@ -62,12 +75,22 @@ export function useBoardState(tournamentId: string | null, withClocks = false) {
     refresh();
   }, [refresh]);
 
+  const refetcher = useRef<Refetcher | null>(null);
+  useEffect(() => {
+    const r = new Refetcher(
+      refresh,
+      withClocks ? {} : { jitterMs: STUDENT_JITTER_MS, minGapMs: STUDENT_MIN_GAP_MS },
+    );
+    refetcher.current = r;
+    return () => r.dispose();
+  }, [refresh, withClocks]);
+  const [subscribed, setSubscribed] = useState(false);
+
   useChannel(
     tournamentId ? channels.lobby(tournamentId) : null,
-    () => {
-      refresh();
-    },
+    () => refetcher.current?.request(),
     (s) => {
+      setSubscribed(s === "SUBSCRIBED");
       // Lobby broadcasts silently stopped → refetch the board immediately.
       // CLOSED included: channelRegistry recreates the channel itself in the
       // background (R11), but the broadcast that channel drop may have
@@ -101,9 +124,14 @@ export function useBoardState(tournamentId: string | null, withClocks = false) {
   const hidden = useTabHidden();
   useEffect(() => {
     if (!tournamentId) return;
-    const id = setInterval(refresh, hidden ? 30000 : 5000);
+    const ms = hidden
+      ? POLL_HIDDEN_MS
+      : subscribed && !withClocks
+        ? POLL_SUBSCRIBED_MS
+        : POLL_MS;
+    const id = setInterval(refresh, ms);
     return () => clearInterval(id);
-  }, [tournamentId, refresh, hidden]);
+  }, [tournamentId, refresh, hidden, subscribed, withClocks]);
 
   return { state, error, errorStatus, errorCode, failures, refresh };
 }
